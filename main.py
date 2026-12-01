@@ -296,53 +296,38 @@ def chat_text(mdl):
     return (model_dir(mdl["id"]) / "chat.txt").read_text(encoding="utf-8")
 
 
-def parse_turns(text, her, me):
-    roles = {her.casefold(): "assistant", me.casefold(): "user"}
-    names = "|".join(re.escape(n) for n in sorted((her, me), key=len, reverse=True))
-    pattern = re.compile(r"^(?:\[[^\]\n]{1,40}\]\s*)?(" + names + r"):(?:\s+(.*))?$", re.IGNORECASE)
-    turns = []
-    role = None
-    for line in text.split("\n"):
-        line = line.strip()
-        found = pattern.match(line)
-        if found:
-            role = roles[found.group(1).casefold()]
-            body = (found.group(2) or "").strip()
-        else:
-            body = line
-        if body and role:
-            turns.append((role, body))
-    return turns
-
-
 def chat_text_for_prompt(mdl):
-    her = mdl["her_name"]
-    me = mdl["me_name"]
-    labels = {"assistant": her, "user": me}
-    turns = parse_turns(chat_text(mdl), her, me)
-    if not turns:
-        return chat_text(mdl).rstrip() + "\n\n[КОНЕЦ АРХИВА. Дальше начинается новый диалог.]"
-    if not re.search(r'[.!?…)"\']\s*$', turns[-1][1]):
-        turns = turns[:-1]
-    lines = [f"{labels[role]}: {body}" for role, body in turns]
+    text = chat_text(mdl).rstrip()
+    lines = text.split("\n")
+    if lines and not re.search(r'[.!?…)"\']\s*$', lines[-1]):
+        lines = lines[:-1]
     return "\n".join(lines) + "\n\n[КОНЕЦ АРХИВА. Дальше начинается новый диалог.]"
 
 
-def clean_reply(reply, her):
-    lines = []
-    for line in reply.split("\n"):
-        line = re.sub(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?" + re.escape(her) + r":\s*", "", line, flags=re.IGNORECASE)
-        lines.append(line)
-    return "\n".join(lines).strip()
+TURN_RE = re.compile(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):\s(.*)$")
 
 
 def few_shot(mdl):
+    her = mdl["her_name"].casefold()
+    me = mdl["me_name"].casefold()
     turns = []
-    for role, body in parse_turns(chat_text(mdl), mdl["her_name"], mdl["me_name"]):
-        if turns and turns[-1]["role"] == role:
-            turns[-1]["content"] += "\n" + body
-        else:
-            turns.append({"role": role, "content": body})
+    skip = False
+    for line in chat_text(mdl).split("\n"):
+        line = line.strip()
+        found = TURN_RE.match(line)
+        if found:
+            nick = found.group(1).strip().casefold()
+            body = found.group(2).strip()
+            role = "assistant" if nick == her else "user" if nick == me else None
+            skip = role is None or not body
+            if skip:
+                continue
+            if turns and turns[-1]["role"] == role:
+                turns[-1]["content"] += "\n" + body
+            else:
+                turns.append({"role": role, "content": body})
+        elif line and turns and not skip:
+            turns[-1]["content"] += "\n" + line
     picked = []
     size = 0
     for t in reversed(turns):
@@ -440,7 +425,7 @@ def trim_chat(text):
 def nick_error(nick, chat):
     if nick.casefold() in chat.casefold():
         return None
-    found = Counter(re.findall(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):(?:\s|$)", chat, re.M))
+    found = Counter(re.findall(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):\s", chat, re.M))
     msg = f"Ника «{nick}» нет в переписке. Проверь написание."
     if found:
         msg += "\nПохоже, в переписке есть: " + ", ".join(n for n, _ in found.most_common(4))
@@ -563,9 +548,6 @@ def system_prompt(mdl):
 
 ЧТО ТАКОЕ ФАЙЛ НИЖЕ
 Ниже — АРХИВ СТИЛЯ. Это старая, уже законченная переписка. Она нужна для того, чтобы ты поняла, КАК {her} пишет и КАКАЯ она как личность: длину сообщений, регистр, пунктуацию, сленг, мат, эмодзи, опечатки, ритм, любимые словечки, манеру реагировать.
-
-ФОРМАТ АРХИВА: каждая строка начинается с ника автора. Строки «{her}:» написала ТЫ. Строки «{me}:» написал собеседник, это НЕ ты.
-Копируй манеру ТОЛЬКО строк «{her}:». Манеру, лексику и пунктуацию строк «{me}:» не перенимай, они нужны лишь как контекст реплик.
 
 Правила обращения с архивом:
 - Это НЕ текущий диалог. Не продолжай его. Не считай его последнюю реплику своей. Не отвечай на неё.
@@ -1673,7 +1655,6 @@ async def chat(m: Message):
             await send(f"ошибка API: {e}")
             return
 
-        reply = clean_reply(reply, mdl["her_name"]) or reply
         history.append({"role": "assistant", "content": reply})
         add_usage(uid, MSG)
         parts = [p.strip() for p in reply.split("\n") if p.strip()][:MAX_PARTS]
