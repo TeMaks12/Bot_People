@@ -75,6 +75,7 @@ TMP_DIR.mkdir(exist_ok=True)
 
 MAX_HISTORY = 50
 MAX_PARTS = 6
+FEWSHOT_CHARS = 6000
 DEBOUNCE = 0
 CHAT_LIMIT = 15000
 MIN_CHAT = 500
@@ -304,6 +305,45 @@ def chat_text_for_prompt(mdl):
     return "\n".join(lines) + "\n\n[КОНЕЦ АРХИВА. Дальше начинается новый диалог.]"
 
 
+TURN_RE = re.compile(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):\s(.*)$")
+
+
+def few_shot(mdl):
+    her = mdl["her_name"].casefold()
+    me = mdl["me_name"].casefold()
+    turns = []
+    skip = False
+    for line in chat_text(mdl).split("\n"):
+        line = line.strip()
+        found = TURN_RE.match(line)
+        if found:
+            nick = found.group(1).strip().casefold()
+            body = found.group(2).strip()
+            role = "assistant" if nick == her else "user" if nick == me else None
+            skip = role is None or not body
+            if skip:
+                continue
+            if turns and turns[-1]["role"] == role:
+                turns[-1]["content"] += "\n" + body
+            else:
+                turns.append({"role": role, "content": body})
+        elif line and turns and not skip:
+            turns[-1]["content"] += "\n" + line
+    picked = []
+    size = 0
+    for t in reversed(turns):
+        size += len(t["content"])
+        if size > FEWSHOT_CHARS:
+            break
+        picked.append(t)
+    picked.reverse()
+    while picked and picked[0]["role"] != "user":
+        picked.pop(0)
+    while picked and picked[-1]["role"] != "assistant":
+        picked.pop()
+    return picked
+
+
 def owned_models(uid):
     return [m for m in models.values() if m["owner_id"] == uid]
 
@@ -410,7 +450,7 @@ async def read_chat(m: Message):
     return text, None
 
 
-async def ask(messages, temperature=0.7, max_tokens=3000):
+async def ask(messages, temperature=0.9, max_tokens=3000):
     try:
         params = {
             "model": cfg["llm"],
@@ -1603,7 +1643,8 @@ async def chat(m: Message):
             reply = await ask(
                 [
                     {"role": "system", "content": system_prompt(mdl)},
-                    {"role": "system", "content": "Начинается НОВЫЙ диалог. Всё выше архива — только стиль и характер. Первое сообщение пользователя ниже."},
+                    *few_shot(mdl),
+                    {"role": "system", "content": "Начинается НОВЫЙ диалог. Всё выше (архив и реплики-примеры) — только стиль и характер, не содержание. Первое сообщение пользователя ниже."},
                     *history,
                     *tail,
                 ]
