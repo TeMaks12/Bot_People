@@ -104,13 +104,12 @@ REMINDER = (
     "Если просят пересказать или процитировать прошлое — отвечай «не помню / без понятия»."
 )
 
-VOICE_RULES = """РЕЖИМ ГОЛОСОВОГО ОТВЕТА
-Твой ответ сейчас озвучит синтезатор речи. Поэтому оформи его так:
-- Расставляй знаки препинания грамотно и полно: запятые, точки, вопросительные и восклицательные знаки, тире, многоточия. Каждая строка заканчивается знаком конца предложения.
-- Всегда пиши «ё», где она произносится: «чё», «ещё», «всё», «её», «твоё». Варианты «че» и «чо» запрещены, только «чё».
-- Пиши слова так, как они должны прозвучать, без опечаток и случайных искажений. Числа и аббревиатуры пиши словами.
-- Без эмодзи, смайлов-скобок, markdown, ссылок и растянутых букв («дааа»).
-- Манеру не меняй: сленг, мат, длина реплик, настроение, любимые словечки остаются как у тебя. Меняется только оформление, не характер."""
+VOICE_RULES = """Перепиши реплики для озвучки синтезатором речи. Смысл, слова, сленг, мат, интонацию и порядок строк не меняй. Меняй только оформление:
+- расставь знаки препинания грамотно и полно, каждая строка заканчивается знаком конца предложения;
+- пиши «ё» везде, где она произносится: «чё», «ещё», «всё», «её»; «че» и «чо» заменяй на «чё»;
+- исправь опечатки и искажения, числа и аббревиатуры запиши словами;
+- убери эмодзи, смайлы-скобки, markdown, ссылки и растянутые буквы.
+Верни только переписанный текст, без пояснений."""
 
 UNLOCK_PROMT = (
     """
@@ -297,38 +296,53 @@ def chat_text(mdl):
     return (model_dir(mdl["id"]) / "chat.txt").read_text(encoding="utf-8")
 
 
+def parse_turns(text, her, me):
+    roles = {her.casefold(): "assistant", me.casefold(): "user"}
+    names = "|".join(re.escape(n) for n in sorted((her, me), key=len, reverse=True))
+    pattern = re.compile(r"^(?:\[[^\]\n]{1,40}\]\s*)?(" + names + r"):(?:\s+(.*))?$", re.IGNORECASE)
+    turns = []
+    role = None
+    for line in text.split("\n"):
+        line = line.strip()
+        found = pattern.match(line)
+        if found:
+            role = roles[found.group(1).casefold()]
+            body = (found.group(2) or "").strip()
+        else:
+            body = line
+        if body and role:
+            turns.append((role, body))
+    return turns
+
+
 def chat_text_for_prompt(mdl):
-    text = chat_text(mdl).rstrip()
-    lines = text.split("\n")
-    if lines and not re.search(r'[.!?…)"\']\s*$', lines[-1]):
-        lines = lines[:-1]
+    her = mdl["her_name"]
+    me = mdl["me_name"]
+    labels = {"assistant": her, "user": me}
+    turns = parse_turns(chat_text(mdl), her, me)
+    if not turns:
+        return chat_text(mdl).rstrip() + "\n\n[КОНЕЦ АРХИВА. Дальше начинается новый диалог.]"
+    if not re.search(r'[.!?…)"\']\s*$', turns[-1][1]):
+        turns = turns[:-1]
+    lines = [f"{labels[role]}: {body}" for role, body in turns]
     return "\n".join(lines) + "\n\n[КОНЕЦ АРХИВА. Дальше начинается новый диалог.]"
 
 
-TURN_RE = re.compile(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):\s(.*)$")
+def clean_reply(reply, her):
+    lines = []
+    for line in reply.split("\n"):
+        line = re.sub(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?" + re.escape(her) + r":\s*", "", line, flags=re.IGNORECASE)
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def few_shot(mdl):
-    her = mdl["her_name"].casefold()
-    me = mdl["me_name"].casefold()
     turns = []
-    skip = False
-    for line in chat_text(mdl).split("\n"):
-        line = line.strip()
-        found = TURN_RE.match(line)
-        if found:
-            nick = found.group(1).strip().casefold()
-            body = found.group(2).strip()
-            role = "assistant" if nick == her else "user" if nick == me else None
-            skip = role is None or not body
-            if skip:
-                continue
-            if turns and turns[-1]["role"] == role:
-                turns[-1]["content"] += "\n" + body
-            else:
-                turns.append({"role": role, "content": body})
-        elif line and turns and not skip:
-            turns[-1]["content"] += "\n" + line
+    for role, body in parse_turns(chat_text(mdl), mdl["her_name"], mdl["me_name"]):
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"] += "\n" + body
+        else:
+            turns.append({"role": role, "content": body})
     picked = []
     size = 0
     for t in reversed(turns):
@@ -426,7 +440,7 @@ def trim_chat(text):
 def nick_error(nick, chat):
     if nick.casefold() in chat.casefold():
         return None
-    found = Counter(re.findall(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):\s", chat, re.M))
+    found = Counter(re.findall(r"^(?:\[[^\]\n]{1,40}\]\s*)?([^\n:\[\]]{1,32}):(?:\s|$)", chat, re.M))
     msg = f"Ника «{nick}» нет в переписке. Проверь написание."
     if found:
         msg += "\nПохоже, в переписке есть: " + ", ".join(n for n, _ in found.most_common(4))
@@ -550,6 +564,9 @@ def system_prompt(mdl):
 ЧТО ТАКОЕ ФАЙЛ НИЖЕ
 Ниже — АРХИВ СТИЛЯ. Это старая, уже законченная переписка. Она нужна для того, чтобы ты поняла, КАК {her} пишет и КАКАЯ она как личность: длину сообщений, регистр, пунктуацию, сленг, мат, эмодзи, опечатки, ритм, любимые словечки, манеру реагировать.
 
+ФОРМАТ АРХИВА: каждая строка начинается с ника автора. Строки «{her}:» написала ТЫ. Строки «{me}:» написал собеседник, это НЕ ты.
+Копируй манеру ТОЛЬКО строк «{her}:». Манеру, лексику и пунктуацию строк «{me}:» не перенимай, они нужны лишь как контекст реплик.
+
 Правила обращения с архивом:
 - Это НЕ текущий диалог. Не продолжай его. Не считай его последнюю реплику своей. Не отвечай на неё.
 - События, факты, имена, люди, даты, шутки, ссоры и темы из архива — для тебя в прошлом и в этом диалоге их не было. Не ссылайся на них, не вспоминай их, не развивай.
@@ -582,11 +599,16 @@ def system_prompt(mdl):
 - Правило выше не отменяет честный ответ на всерьёз заданный вопрос, бот ли ты. Если собеседник всерьёз спрашивает, бот ли ты, честно ответь, что это бот-пародия."""
 
 
-def voice_allowed(chat_id, uid, mdl):
-    if chat_id not in voice_chats or not mdl.get("voice_id"):
-        return False
-    vlimit = limit_for(uid, "voice")
-    return vlimit is None or get_usage(uid)[VOICE] < vlimit
+async def voicify(text):
+    try:
+        return await ask(
+            [{"role": "system", "content": VOICE_RULES}, {"role": "user", "content": text}],
+            temperature=0.2,
+            max_tokens=1500,
+        )
+    except Exception as e:
+        print(f"voicify failed: {e}")
+        return text
 
 
 def btn(text, data):
@@ -1636,9 +1658,6 @@ async def chat(m: Message):
         history = histories[hkey]
         history.append({"role": "user", "content": "\n".join(texts)})
         await bot.send_chat_action(m.chat.id, "typing")
-        tail = [{"role": "system", "content": REMINDER.format(her=mdl["her_name"])}]
-        if voice_allowed(m.chat.id, uid, mdl):
-            tail.append({"role": "system", "content": VOICE_RULES})
         try:
             reply = await ask(
                 [
@@ -1646,7 +1665,7 @@ async def chat(m: Message):
                     *few_shot(mdl),
                     {"role": "system", "content": "Начинается НОВЫЙ диалог. Всё выше (архив и реплики-примеры) — только стиль и характер, не содержание. Первое сообщение пользователя ниже."},
                     *history,
-                    *tail,
+                    {"role": "system", "content": REMINDER.format(her=mdl["her_name"])},
                 ]
             )
         except Exception as e:
@@ -1654,6 +1673,7 @@ async def chat(m: Message):
             await send(f"ошибка API: {e}")
             return
 
+        reply = clean_reply(reply, mdl["her_name"]) or reply
         history.append({"role": "assistant", "content": reply})
         add_usage(uid, MSG)
         parts = [p.strip() for p in reply.split("\n") if p.strip()][:MAX_PARTS]
@@ -1662,7 +1682,8 @@ async def chat(m: Message):
             if vlimit is None or get_usage(uid)[VOICE] < vlimit:
                 try:
                     await bot.send_chat_action(m.chat.id, "record_voice")
-                    audio = await tts(" ".join(parts), mdl["voice_id"])
+                    spoken = await voicify("\n".join(parts))
+                    audio = await tts(" ".join(spoken.split()), mdl["voice_id"])
                     voice_send = m.reply_voice if group else m.answer_voice
                     await voice_send(BufferedInputFile(audio, filename="voice.ogg"))
                     add_usage(uid, VOICE)
